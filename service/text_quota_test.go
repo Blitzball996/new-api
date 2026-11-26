@@ -172,6 +172,39 @@ func TestCacheWriteTokensTotal(t *testing.T) {
 	})
 }
 
+func TestLogTotalTokensFromSummary(t *testing.T) {
+	t.Run("anthropic cache read and split cache creation", func(t *testing.T) {
+		summary := textQuotaSummary{
+			PromptTokens:          100,
+			CompletionTokens:      50,
+			CacheTokens:           200,
+			CacheCreationTokens5m: 12,
+			CacheCreationTokens1h: 8,
+			IsClaudeUsageSemantic: true,
+		}
+		require.Equal(t, 370, logTotalTokensFromSummary(summary))
+	})
+
+	t.Run("openai prompt already includes cache", func(t *testing.T) {
+		summary := textQuotaSummary{
+			PromptTokens:        300,
+			CompletionTokens:    50,
+			CacheTokens:         200,
+			CacheCreationTokens: 20,
+		}
+		require.Equal(t, 350, logTotalTokensFromSummary(summary))
+	})
+
+	t.Run("anthropic without cache", func(t *testing.T) {
+		summary := textQuotaSummary{
+			PromptTokens:          100,
+			CompletionTokens:      50,
+			IsClaudeUsageSemantic: true,
+		}
+		require.Equal(t, 150, logTotalTokensFromSummary(summary))
+	})
+}
+
 func TestCalculateTextQuotaSummaryHandlesLegacyClaudeDerivedOpenAIUsage(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
