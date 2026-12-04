@@ -1,15 +1,21 @@
 package openai
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -170,4 +176,95 @@ func TestOpenaiImageStreamHandlerRecordsUpstreamErrorEvent(t *testing.T) {
 	// is still forwarded in the data: payload (stream ID 77).
 	require.Contains(t, recorder.Body.String(), `event: upstream_error`)
 	require.Contains(t, recorder.Body.String(), `stream ID 77`)
+}
+
+func TestOpenAIImageTaskPollsUntilImageIsAvailable(t *testing.T) {
+	service.InitHttpClient()
+	const ready = `{"status":"completed","data":[{"url":"https://example.com/result.png"}]}`
+	var polls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/task/123" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch polls.Add(1) {
+		case 1:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 2:
+			_, _ = io.WriteString(w, `{"status":"processing","data":null}`)
+		default:
+			_, _ = io.WriteString(w, ready)
+		}
+	}))
+	defer upstream.Close()
+
+	body := `{"object":"image.generation.task","status":"queued","poll_path":"/task/123","data":[]}`
+	c, recorder, resp, info := newImageTestContext(t, body, "application/json", false)
+	resp.StatusCode = http.StatusAccepted
+	info.ChannelBaseUrl = upstream.URL
+
+	usage, apiErr := OpenaiImageHandler(c, info, resp)
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Equal(t, http.StatusOK, recorder.Code)
+	require.JSONEq(t, ready, recorder.Body.String())
+	assert.Equal(t, int32(3), polls.Load())
+}
+
+func TestOpenAIImageTaskPollingStopsAtDeadline(t *testing.T) {
+	service.InitHttpClient()
+	receivedPoll := make(chan struct{}, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedPoll <- struct{}{}
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+
+	body := `{"object":"image.generation.task","status":"queued","poll_path":"/task/123"}`
+	c, recorder, resp, info := newImageTestContext(t, body, "application/json", false)
+	info.ChannelBaseUrl = upstream.URL
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 4*time.Second)
+	defer cancel()
+	c.Request = c.Request.WithContext(ctx)
+
+	usage, apiErr := OpenaiImageHandler(c, info, resp)
+	require.NotNil(t, apiErr)
+	require.NotEmpty(t, receivedPoll)
+	assert.Nil(t, usage)
+	assert.Equal(t, http.StatusGatewayTimeout, apiErr.StatusCode)
+	assert.True(t, types.IsSkipRetryError(apiErr))
+	assert.Empty(t, recorder.Body.String())
+}
+
+func TestOpenAIImageTaskRejectsEmptyOrFailedResults(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		message string
+	}{
+		{"missing poll URL", `{"object":"image.generation.task","status":"processing","data":[ ]}`, "has no polling URL"},
+		{"completed without images", `{"object":"image.generation.task","status":"completed","data":[{}]}`, "completed without images"},
+		{"failed with string error", `{"object":"image.generation.task","status":"failed","error":"upstream rejected image task"}`, "upstream rejected image task"},
+		{"empty synchronous response", `{"data":[]}`, "upstream image response contains no images"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			for _, stream := range []bool{false, true} {
+				c, recorder, resp, info := newImageTestContext(t, test.body, "application/json", stream)
+				respond := OpenaiImageHandler
+				if stream {
+					respond = OpenaiImageStreamHandler
+				}
+				usage, apiErr := respond(c, info, resp)
+				require.NotNil(t, apiErr)
+				assert.Nil(t, usage)
+				assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+				assert.Contains(t, apiErr.Error(), test.message)
+				assert.Empty(t, recorder.Body.String())
+			}
+		})
+	}
 }

@@ -2,16 +2,19 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
@@ -90,6 +93,25 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 
 	statusCodeMappingStr := c.GetString("status_code_mapping")
 
+	isOpenAIImageGeneration := info.RelayMode == relayconstant.RelayModeImagesGenerations && info.ApiType == constant.APITypeOpenAI
+	if isOpenAIImageGeneration && !info.IsStream {
+		timeout := 5 * time.Minute
+		if common.RelayTimeout > 0 {
+			timeout = time.Duration(common.RelayTimeout) * time.Second
+		}
+		request := c.Request
+		ctx, cancel := context.WithTimeout(request.Context(), timeout)
+		c.Request = request.WithContext(ctx)
+		defer func() {
+			defer cancel()
+			c.Request = request
+			if newAPIError != nil && ctx.Err() == context.DeadlineExceeded {
+				newAPIError = types.NewOpenAIError(fmt.Errorf("upstream image generation timed out after %s", timeout),
+					types.ErrorCodeDoRequestFailed, http.StatusGatewayTimeout, types.ErrOptionWithSkipRetry())
+			}
+		}()
+	}
+
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {
 		return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
@@ -98,7 +120,8 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	if resp != nil {
 		httpResp = resp.(*http.Response)
 		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
-		if httpResp.StatusCode != http.StatusOK {
+		isAcceptedImageTask := isOpenAIImageGeneration && httpResp.StatusCode == http.StatusAccepted
+		if httpResp.StatusCode != http.StatusOK && !isAcceptedImageTask {
 			if httpResp.StatusCode == http.StatusCreated && info.ApiType == constant.APITypeReplicate {
 				// replicate channel returns 201 Created when using Prefer: wait, treat it as success.
 				httpResp.StatusCode = http.StatusOK

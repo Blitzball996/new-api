@@ -1,7 +1,9 @@
 package openai
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // OpenaiImageHandler handles non-streaming OpenAI image responses
@@ -29,15 +32,9 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
 
-	// 部分兼容上游（如 gpt-image-2）名义上同步，实际首次返回异步任务壳：
-	// object=image.generation.task, data=[], 带 poll_path。此时在网关侧轮询
-	// 直至出图，保持对客户端的同步语义。
-	if targets := extractImagePollTargets(responseBody, info.ChannelBaseUrl); len(targets) > 0 {
-		polledBody, pollErr := pollOpenaiImageTask(c, info, targets)
-		if pollErr != nil {
-			return nil, pollErr
-		}
-		responseBody = polledBody
+	responseBody, taskErr := resolveOpenAIImageTask(c, info, responseBody)
+	if taskErr != nil {
+		return nil, taskErr
 	}
 
 	var usageResp dto.SimpleResponse
@@ -48,6 +45,14 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 
 	if oaiError := usageResp.GetOpenAIError(); oaiError.IsUpstreamError() {
 		return nil, types.WithOpenAIError(*oaiError, oaiError.HTTPStatusCode(resp.StatusCode))
+	}
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		if len(openAIImageResults(responseBody)) == 0 {
+			return nil, newImageTaskError("upstream image response contains no images")
+		}
+		if resp.StatusCode == http.StatusAccepted {
+			resp.StatusCode = http.StatusOK
+		}
 	}
 
 	// 写入新的 response body
@@ -211,15 +216,22 @@ func OpenaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
 
-	var imageResp dto.ImageResponse
-	if err := common.Unmarshal(responseBody, &imageResp); err != nil {
-		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	responseBody, taskErr := resolveOpenAIImageTask(c, info, responseBody)
+	if taskErr != nil {
+		return nil, taskErr
 	}
 
 	var usageResp dto.SimpleResponse
-	_ = common.Unmarshal(responseBody, &usageResp)
+	if err := common.Unmarshal(responseBody, &usageResp); err != nil {
+		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+	}
 	if oaiError := usageResp.GetOpenAIError(); oaiError.IsUpstreamError() {
 		return nil, types.WithOpenAIError(*oaiError, oaiError.HTTPStatusCode(resp.StatusCode))
+	}
+
+	images := openAIImageResults(responseBody)
+	if len(images) == 0 {
+		return nil, newImageTaskError("upstream image response contains no images")
 	}
 	normalizeOpenAIUsage(&usageResp.Usage)
 	applyUsagePostProcessing(info, &usageResp.Usage, responseBody)
@@ -227,14 +239,14 @@ func OpenaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 	helper.SetEventStreamHeaders(c)
 	c.Status(http.StatusOK)
 
-	created := imageResp.Created
+	created := gjson.GetBytes(responseBody, "created").Int()
 	if created == 0 {
 		created = time.Now().Unix()
 	}
 	if info != nil {
 		info.SetFirstResponseTime()
 	}
-	for _, image := range imageResp.Data {
+	for _, image := range images {
 		payload := map[string]any{
 			"type":       "image_generation.completed",
 			"created_at": created,
@@ -265,7 +277,7 @@ func OpenaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 		return &usageResp.Usage, nil
 	}
 	if info != nil {
-		info.ReceivedResponseCount += len(imageResp.Data)
+		info.ReceivedResponseCount += len(images)
 		if info.StreamStatus == nil {
 			info.StreamStatus = relaycommon.NewStreamStatus()
 		}
@@ -300,11 +312,10 @@ func writeOpenaiImageStreamDone(c *gin.Context) error {
 // imageTaskEnvelope describes the async task shell some compatible
 // upstreams (e.g. gpt-image-2) return from /v1/images/generations.
 type imageTaskEnvelope struct {
-	Object   string          `json:"object"`
-	Status   string          `json:"status"`
-	PollPath string          `json:"poll_path"`
-	PollURL  string          `json:"poll_url"`
-	Data     json.RawMessage `json:"data"`
+	Object   string `json:"object"`
+	Status   string `json:"status"`
+	PollPath string `json:"poll_path"`
+	PollURL  string `json:"poll_url"`
 	Metadata struct {
 		Status   string `json:"status"`
 		PollPath string `json:"poll_path"`
@@ -322,38 +333,118 @@ func (e *imageTaskEnvelope) errorMessage() string {
 		return ""
 	}
 	var s string
-	if err := json.Unmarshal(e.Error, &s); err == nil {
+	if err := common.Unmarshal(e.Error, &s); err == nil {
 		return s
 	}
 	var obj struct {
 		Message string `json:"message"`
 	}
-	if err := json.Unmarshal(e.Error, &obj); err == nil && obj.Message != "" {
+	if err := common.Unmarshal(e.Error, &obj); err == nil && obj.Message != "" {
 		return obj.Message
 	}
 	return string(e.Error)
 }
 
-// extractImagePollTargets returns candidate poll URLs (channel base + path
-// first, then the upstream-advertised absolute poll_url) if the body is a
-// non-terminal async task shell, otherwise nil.
-func extractImagePollTargets(body []byte, channelBaseURL string) []string {
+func resolveOpenAIImageTask(c *gin.Context, info *relaycommon.RelayInfo, body []byte) ([]byte, *types.NewAPIError) {
 	var env imageTaskEnvelope
-	if err := common.Unmarshal(body, &env); err != nil {
-		return nil
+	if err := common.Unmarshal(body, &env); err != nil || env.Object != "image.generation.task" {
+		return body, nil
 	}
-	if env.Object != "image.generation.task" {
-		return nil
+	resolved, taskErr := env.resolve(body)
+	if taskErr != nil {
+		return nil, taskErr
 	}
-	status := env.Status
+	if resolved {
+		return body, nil
+	}
+	var channelBaseURL string
+	if info != nil && info.ChannelMeta != nil {
+		channelBaseURL = info.ChannelBaseUrl
+	}
+	targets := env.pollTargets(channelBaseURL)
+	if len(targets) == 0 {
+		return nil, newImageTaskError("upstream image task is pending but has no polling URL")
+	}
+	return pollOpenaiImageTask(c, info, targets)
+}
+
+func newImageTaskError(message string) *types.NewAPIError {
+	return types.NewOpenAIError(errors.New(message), types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+}
+
+// resolve treats a queued or processing task as ready only when it includes an image.
+func (e *imageTaskEnvelope) resolve(body []byte) (bool, *types.NewAPIError) {
+	status := strings.ToLower(strings.TrimSpace(e.Status))
 	if status == "" {
-		status = env.Metadata.Status
+		status = strings.ToLower(strings.TrimSpace(e.Metadata.Status))
 	}
 	switch status {
-	case "succeeded", "success", "completed", "failed", "failure":
-		return nil // terminal state, handle original body as-is
+	case "failed", "failure", "cancelled", "canceled":
+		message := e.errorMessage()
+		if message == "" {
+			message = "upstream image generation task failed"
+		}
+		return false, newImageTaskError(message)
 	}
 
+	if len(openAIImageResults(body)) > 0 {
+		return true, nil
+	}
+	switch status {
+	case "succeeded", "success", "completed":
+		return false, newImageTaskError("upstream image task completed without images")
+	}
+	return false, nil
+}
+
+// openAIImageResults recognizes the standard data array and the response
+// shapes supported by ImageStudio.
+func openAIImageResults(body []byte) []dto.ImageData {
+	result := gjson.ParseBytes(body)
+	for _, path := range []string{"data", "images", "output", "results", "data.data", "data.images"} {
+		list := result.Get(path)
+		if !list.IsArray() {
+			continue
+		}
+		var images []dto.ImageData
+		list.ForEach(func(_, item gjson.Result) bool {
+			image := openAIImageResult(item)
+			if image.Url != "" || image.B64Json != "" {
+				images = append(images, image)
+			}
+			return true
+		})
+		if len(images) > 0 {
+			return images
+		}
+	}
+	image := openAIImageResult(result)
+	if image.Url != "" || image.B64Json != "" {
+		return []dto.ImageData{image}
+	}
+	return nil
+}
+
+func openAIImageResult(item gjson.Result) dto.ImageData {
+	if item.Type == gjson.String {
+		url := strings.TrimSpace(item.Str)
+		if strings.HasPrefix(url, "https://") || strings.HasPrefix(url, "http://") || strings.HasPrefix(url, "data:image/") {
+			return dto.ImageData{Url: url}
+		}
+		return dto.ImageData{}
+	}
+	url := strings.TrimSpace(item.Get("url").Str)
+	if url == "" {
+		url = strings.TrimSpace(item.Get("image_url").Str)
+	}
+	base64 := strings.TrimSpace(item.Get("b64_json").Str)
+	if base64 == "" {
+		base64 = strings.TrimSpace(item.Get("base64").Str)
+	}
+	return dto.ImageData{Url: url, B64Json: base64, RevisedPrompt: item.Get("revised_prompt").Str}
+}
+
+func (env *imageTaskEnvelope) pollTargets(channelBaseURL string) []string {
 	var targets []string
 	pollPath := env.PollPath
 	if pollPath == "" {
@@ -382,85 +473,105 @@ func pollOpenaiImageTask(c *gin.Context, info *relaycommon.RelayInfo, targets []
 	if common.RelayTimeout > 0 {
 		deadline = time.Duration(common.RelayTimeout) * time.Second
 	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), deadline)
+	defer cancel()
 
-	client := service.GetHttpClient()
-	start := time.Now()
-	interval := 2 * time.Second
+	if info == nil || info.ChannelMeta == nil {
+		return nil, newImageTaskError("missing channel configuration for upstream image task")
+	}
+	client, err := service.GetHttpClientWithProxy(info.ChannelSetting.Proxy)
+	if err != nil {
+		return nil, newImageTaskError("could not initialize the proxy for upstream image polling")
+	}
+	const pollInterval = 2 * time.Second
 	targetIdx := 0
+	consecutiveFailures := 0
 
 	for {
-		if time.Since(start) > deadline {
-			return nil, types.NewOpenAIError(
-				fmt.Errorf("image task polling timed out after %s", deadline),
-				types.ErrorCodeDoRequestFailed, http.StatusGatewayTimeout)
-		}
 		select {
-		case <-c.Request.Context().Done():
-			return nil, types.NewOpenAIError(c.Request.Context().Err(),
-				types.ErrorCodeDoRequestFailed, http.StatusBadGateway)
-		case <-time.After(interval):
+		case <-ctx.Done():
+			return nil, imagePollingContextError(ctx.Err())
+		case <-time.After(pollInterval):
 		}
 
 		pollURL := targets[targetIdx]
-		req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodGet, pollURL, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, pollURL, nil)
 		if err != nil {
-			return nil, types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
+			return nil, newImageTaskError("invalid polling URL for upstream image task")
 		}
 		req.Header.Set("Authorization", "Bearer "+info.ApiKey)
 
 		resp, err := client.Do(req)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, imagePollingContextError(ctx.Err())
+			}
 			// network error on this target: fail over if another candidate exists
 			if targetIdx+1 < len(targets) {
 				logger.LogWarn(c, fmt.Sprintf("image task poll %s error: %s, failing over", pollURL, err.Error()))
 				targetIdx++
+				consecutiveFailures = 0
 				continue
 			}
-			return nil, types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusBadGateway)
+			consecutiveFailures++
+			if consecutiveFailures < 3 {
+				continue
+			}
+			return nil, newImageTaskError("could not reach the upstream image task status endpoint")
 		}
 		body, err := io.ReadAll(resp.Body)
 		service.CloseResponseBodyGracefully(resp)
 		if err != nil {
-			return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
+			if ctx.Err() != nil {
+				return nil, imagePollingContextError(ctx.Err())
+			}
+			consecutiveFailures++
+			if consecutiveFailures < 3 {
+				continue
+			}
+			return nil, newImageTaskError("could not read the upstream image task status")
 		}
 		if resp.StatusCode == http.StatusNotFound && targetIdx+1 < len(targets) {
 			// poll route not exposed on this host, try the next candidate
 			logger.LogWarn(c, fmt.Sprintf("image task poll %s returned 404, failing over", pollURL))
 			targetIdx++
+			consecutiveFailures = 0
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
+			switch resp.StatusCode {
+			case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				consecutiveFailures++
+				if consecutiveFailures < 3 {
+					continue
+				}
+			}
 			return nil, types.WithOpenAIError(types.OpenAIError{
 				Message: fmt.Sprintf("image task poll failed with status %d", resp.StatusCode),
 				Type:    "upstream_error",
-			}, resp.StatusCode)
+			}, resp.StatusCode, types.ErrOptionWithSkipRetry())
 		}
+		consecutiveFailures = 0
 
 		var env imageTaskEnvelope
 		if err := common.Unmarshal(body, &env); err != nil {
-			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+			return nil, newImageTaskError("invalid upstream image task status response")
 		}
-		status := env.Status
-		if status == "" {
-			status = env.Metadata.Status
+		resolved, taskErr := env.resolve(body)
+		if taskErr != nil {
+			return nil, taskErr
 		}
-		switch status {
-		case "succeeded", "success", "completed":
-			return body, nil
-		case "failed", "failure", "cancelled":
-			msg := "image generation task failed"
-			if m := env.errorMessage(); m != "" {
-				msg = m
-			}
-			return nil, types.WithOpenAIError(types.OpenAIError{
-				Message: msg,
-				Type:    "upstream_error",
-			}, http.StatusBadGateway)
-		}
-		// non-terminal (processing/queued): if data already carries images, return early
-		if len(env.Data) > 2 { // longer than "[]"
+		if resolved {
 			return body, nil
 		}
-		logger.LogDebug(c, fmt.Sprintf("image task poll %s still %s, polling again", pollURL, status))
 	}
+}
+
+func imagePollingContextError(err error) *types.NewAPIError {
+	status := http.StatusBadGateway
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("upstream image task polling timed out: %w", err)
+		status = http.StatusGatewayTimeout
+	}
+	return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, status, types.ErrOptionWithSkipRetry())
 }
