@@ -33,7 +33,7 @@ const HISTORY_STORAGE_KEY = 'imagestudio_history';
 const MAX_HISTORY = 50;
 const MAX_REF_IMAGES = 6;
 // 上游 /v1/images/generations 为同步接口，生成期间需要较长等待
-const REQUEST_TIMEOUT_MS = 600000;
+const REQUEST_TIMEOUT_MS = 630000;
 
 // 参考图仅 pro 模型支持
 const supportsRefImage = (id) => id.toLowerCase().includes('pro');

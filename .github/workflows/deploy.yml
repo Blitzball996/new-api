@@ -74,6 +74,20 @@ jobs:
     needs: build-and-push
     runs-on: ubuntu-latest
     steps:
+      - name: Check out deployment files
+        uses: actions/checkout@v4
+
+      - name: Upload image timeout override
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          port: ${{ secrets.SSH_PORT }}
+          source: deploy/image-timeout.override.yml
+          target: ${{ secrets.DEPLOY_PATH }}
+          strip_components: 1
+
       - name: Deploy to server
         uses: appleboy/ssh-action@v1.2.0
         with:
@@ -84,15 +98,109 @@ jobs:
           script: |
             set -e
             cd ${{ secrets.DEPLOY_PATH }}
-            docker compose pull new-api
-            docker compose up -d new-api
-            # Allow large Responses/Codex request bodies at the host reverse proxy.
+            if [ ! -f image-timeout.override.yml ]; then
+              echo "Image timeout Compose override was not uploaded."
+              exit 1
+            fi
+            BASE_COMPOSE_FILE=
+            for candidate in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
+              if [ -f "$candidate" ]; then
+                BASE_COMPOSE_FILE=$candidate
+                break
+              fi
+            done
+            if [ -z "$BASE_COMPOSE_FILE" ]; then
+              echo "No Compose file found in the deployment directory."
+              exit 1
+            fi
+            set -- -f "$BASE_COMPOSE_FILE"
+            case "$BASE_COMPOSE_FILE" in
+              compose.yaml) DEFAULT_COMPOSE_OVERRIDE=compose.override.yaml ;;
+              compose.yml) DEFAULT_COMPOSE_OVERRIDE=compose.override.yml ;;
+              docker-compose.yaml) DEFAULT_COMPOSE_OVERRIDE=docker-compose.override.yaml ;;
+              docker-compose.yml) DEFAULT_COMPOSE_OVERRIDE=docker-compose.override.yml ;;
+            esac
+            if [ -f "$DEFAULT_COMPOSE_OVERRIDE" ]; then
+              set -- "$@" -f "$DEFAULT_COMPOSE_OVERRIDE"
+            fi
+            set -- "$@" -f image-timeout.override.yml
+
+            # Allow long image generations and large requests at the host reverse proxy.
             NGINX_BIN=/www/server/nginx/sbin/nginx
-            [ -x "$NGINX_BIN" ] || NGINX_BIN=$(command -v nginx)
-            if [ -n "$NGINX_BIN" ]; then
-              find /www/server/nginx/conf -type f \( -name '*.conf' -o -name 'nginx.conf' \) -print0 2>/dev/null |
-                xargs -0 -r sed -i -E 's/^[[:space:]]*client_max_body_size[[:space:]]+[^;]+;/        client_max_body_size 1024m;/'
-              "$NGINX_BIN" -t
-              "$NGINX_BIN" -s reload
+            [ -x "$NGINX_BIN" ] || NGINX_BIN=$(command -v nginx || true)
+            NGINX_CONF_DIR=/www/server/nginx/conf
+            NGINX_MAIN_CONF=$NGINX_CONF_DIR/nginx.conf
+            if [ -z "$NGINX_BIN" ] || [ ! -f "$NGINX_MAIN_CONF" ]; then
+              echo "Nginx binary or main config not found; cannot apply the image request timeout."
+              exit 1
+            fi
+
+            if ! grep -Eq '^[[:space:]]*http[[:space:]]*[{]' "$NGINX_MAIN_CONF"; then
+              echo "Could not find the Nginx http block in $NGINX_MAIN_CONF."
+              exit 1
+            fi
+
+            NGINX_BACKUP_DIR=$(mktemp -d /tmp/new-api-nginx.XXXXXX)
+            tar -C "$NGINX_CONF_DIR" -cf "$NGINX_BACKUP_DIR/config.tar" .
+            restore_nginx_config() {
+              tar -C "$NGINX_CONF_DIR" -xf "$NGINX_BACKUP_DIR/config.tar"
+              if "$NGINX_BIN" -t; then
+                "$NGINX_BIN" -s reload
+              fi
+            }
+
+            if ! find "$NGINX_CONF_DIR" -type f \( -name '*.conf' -o -name 'nginx.conf' \) -print0 |
+              xargs -0 -r sed -i -E \
+                -e 's/^([[:space:]]*)client_max_body_size[[:space:]]+[^;]+;/\1client_max_body_size 1024m;/' \
+                -e 's/^([[:space:]]*)proxy_read_timeout[[:space:]]+[^;]+;/\1proxy_read_timeout 660s;/' \
+                -e 's/^([[:space:]]*)proxy_send_timeout[[:space:]]+[^;]+;/\1proxy_send_timeout 660s;/' \
+                -e 's/^([[:space:]]*)send_timeout[[:space:]]+[^;]+;/\1send_timeout 660s;/'; then
+              restore_nginx_config
+              echo "Could not update the Nginx timeout directives. Restored the previous configuration."
+              exit 1
+            fi
+
+            if ! grep -Fq '# Managed by new-api CI' "$NGINX_MAIN_CONF"; then
+              if ! sed -i '/^[[:space:]]*http[[:space:]]*[{]/a\
+                # Managed by new-api CI\
+                proxy_read_timeout 660s;\
+                proxy_send_timeout 660s;\
+                send_timeout 660s;' "$NGINX_MAIN_CONF"; then
+                restore_nginx_config
+                echo "Could not add default Nginx timeouts. Restored the previous configuration."
+                exit 1
+              fi
+            fi
+
+            if ! "$NGINX_BIN" -t; then
+              restore_nginx_config
+              echo "Nginx config check failed. Restored the previous configuration."
+              exit 1
+            fi
+            if ! "$NGINX_BIN" -T 2>&1 | grep -Fq 'proxy_read_timeout 660s;'; then
+              restore_nginx_config
+              echo "Nginx did not load the expected proxy_read_timeout."
+              exit 1
+            fi
+            if ! "$NGINX_BIN" -T 2>&1 | grep -Fq 'proxy_send_timeout 660s;'; then
+              restore_nginx_config
+              echo "Nginx did not load the expected proxy_send_timeout."
+              exit 1
+            fi
+            if ! "$NGINX_BIN" -s reload; then
+              restore_nginx_config
+              echo "Nginx reload failed. Restored the previous configuration."
+              exit 1
+            fi
+
+            rm -f "$NGINX_BACKUP_DIR/config.tar"
+            rmdir "$NGINX_BACKUP_DIR"
+
+            docker compose "$@" pull new-api
+            docker compose "$@" up -d new-api
+            NEW_API_CONTAINER=$(docker compose "$@" ps -q new-api)
+            if [ -z "$NEW_API_CONTAINER" ] || ! docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$NEW_API_CONTAINER" | grep -qx 'RELAY_TIMEOUT=600'; then
+              echo "The running New API container does not have RELAY_TIMEOUT=600."
+              exit 1
             fi
             docker image prune -f

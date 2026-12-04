@@ -1,0 +1,4 @@
+services:
+  new-api:
+    environment:
+      RELAY_TIMEOUT: "600"

@@ -212,6 +212,38 @@ func TestOpenAIImageTaskPollsUntilImageIsAvailable(t *testing.T) {
 	assert.Equal(t, int32(3), polls.Load())
 }
 
+func TestOpenAIImageTaskRetriesTransientPollErrors(t *testing.T) {
+	service.InitHttpClient()
+	const ready = `{"status":"completed","data":[{"url":"https://example.com/result.png"}]}`
+	var polls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/task/123" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if polls.Add(1) < 3 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, ready)
+	}))
+	defer upstream.Close()
+
+	body := `{"object":"image.generation.task","status":"queued","poll_path":"/task/123","data":[]}`
+	c, recorder, resp, info := newImageTestContext(t, body, "application/json", false)
+	resp.StatusCode = http.StatusAccepted
+	info.ChannelBaseUrl = upstream.URL
+
+	usage, apiErr := OpenaiImageHandler(c, info, resp)
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Equal(t, http.StatusOK, recorder.Code)
+	require.JSONEq(t, ready, recorder.Body.String())
+	assert.Equal(t, int32(3), polls.Load())
+}
+
 func TestOpenAIImageTaskPollingStopsAtDeadline(t *testing.T) {
 	service.InitHttpClient()
 	receivedPoll := make(chan struct{}, 1)
@@ -237,6 +269,32 @@ func TestOpenAIImageTaskPollingStopsAtDeadline(t *testing.T) {
 	assert.Equal(t, http.StatusGatewayTimeout, apiErr.StatusCode)
 	assert.True(t, types.IsSkipRetryError(apiErr))
 	assert.Empty(t, recorder.Body.String())
+}
+
+func TestImageTaskPollRetryDelay(t *testing.T) {
+	assert.Equal(t, time.Second, imageTaskPollRetryDelay(1, ""))
+	assert.Equal(t, 2*time.Second, imageTaskPollRetryDelay(2, ""))
+	assert.Equal(t, 8*time.Second, imageTaskPollRetryDelay(6, ""))
+	assert.Equal(t, 3*time.Second, imageTaskPollRetryDelay(1, "3"))
+	assert.Equal(t, 60*time.Second, imageTaskPollRetryDelay(1, "60"))
+	assert.Equal(t, 10*time.Minute, imageTaskPollRetryDelay(1, "999999999"))
+}
+
+func TestImageTaskPollRetryableStatuses(t *testing.T) {
+	for _, status := range []int{
+		http.StatusRequestTimeout,
+		http.StatusTooEarly,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+	} {
+		assert.True(t, isRetryableImageTaskPollStatus(status), "status %d", status)
+	}
+	for _, status := range []int{http.StatusBadRequest, http.StatusNotFound, http.StatusUnauthorized} {
+		assert.False(t, isRetryableImageTaskPollStatus(status), "status %d", status)
+	}
 }
 
 func TestOpenAIImageTaskRejectsEmptyOrFailedResults(t *testing.T) {

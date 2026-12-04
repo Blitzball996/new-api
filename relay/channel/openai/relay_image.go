@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -483,15 +484,17 @@ func pollOpenaiImageTask(c *gin.Context, info *relaycommon.RelayInfo, targets []
 	if err != nil {
 		return nil, newImageTaskError("could not initialize the proxy for upstream image polling")
 	}
-	const pollInterval = 2 * time.Second
+	const (
+		pollInterval         = 2 * time.Second
+		maxConsecutiveErrors = 6
+	)
 	targetIdx := 0
 	consecutiveFailures := 0
+	nextPollDelay := time.Duration(0)
 
 	for {
-		select {
-		case <-ctx.Done():
-			return nil, imagePollingContextError(ctx.Err())
-		case <-time.After(pollInterval):
+		if err := waitForImageTaskPoll(ctx, nextPollDelay); err != nil {
+			return nil, imagePollingContextError(err)
 		}
 
 		pollURL := targets[targetIdx]
@@ -508,13 +511,15 @@ func pollOpenaiImageTask(c *gin.Context, info *relaycommon.RelayInfo, targets []
 			}
 			// network error on this target: fail over if another candidate exists
 			if targetIdx+1 < len(targets) {
-				logger.LogWarn(c, fmt.Sprintf("image task poll %s error: %s, failing over", pollURL, err.Error()))
+				logger.LogWarn(c, fmt.Sprintf("image task poll target %d failed, trying fallback: %s", targetIdx+1, err.Error()))
 				targetIdx++
 				consecutiveFailures = 0
+				nextPollDelay = 0
 				continue
 			}
-			consecutiveFailures++
-			if consecutiveFailures < 3 {
+			if consecutiveFailures++; consecutiveFailures < maxConsecutiveErrors {
+				logger.LogWarn(c, fmt.Sprintf("image task status request failed, retry %d/%d: %s", consecutiveFailures, maxConsecutiveErrors-1, err.Error()))
+				nextPollDelay = imageTaskPollRetryDelay(consecutiveFailures, "")
 				continue
 			}
 			return nil, newImageTaskError("could not reach the upstream image task status endpoint")
@@ -525,24 +530,26 @@ func pollOpenaiImageTask(c *gin.Context, info *relaycommon.RelayInfo, targets []
 			if ctx.Err() != nil {
 				return nil, imagePollingContextError(ctx.Err())
 			}
-			consecutiveFailures++
-			if consecutiveFailures < 3 {
+			if consecutiveFailures++; consecutiveFailures < maxConsecutiveErrors {
+				logger.LogWarn(c, fmt.Sprintf("image task status response could not be read, retry %d/%d", consecutiveFailures, maxConsecutiveErrors-1))
+				nextPollDelay = imageTaskPollRetryDelay(consecutiveFailures, "")
 				continue
 			}
 			return nil, newImageTaskError("could not read the upstream image task status")
 		}
 		if resp.StatusCode == http.StatusNotFound && targetIdx+1 < len(targets) {
 			// poll route not exposed on this host, try the next candidate
-			logger.LogWarn(c, fmt.Sprintf("image task poll %s returned 404, failing over", pollURL))
+			logger.LogWarn(c, fmt.Sprintf("image task poll target %d returned 404, trying fallback", targetIdx+1))
 			targetIdx++
 			consecutiveFailures = 0
+			nextPollDelay = 0
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			switch resp.StatusCode {
-			case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-				consecutiveFailures++
-				if consecutiveFailures < 3 {
+			if isRetryableImageTaskPollStatus(resp.StatusCode) {
+				if consecutiveFailures++; consecutiveFailures < maxConsecutiveErrors {
+					logger.LogWarn(c, fmt.Sprintf("image task status endpoint returned %d, retry %d/%d", resp.StatusCode, consecutiveFailures, maxConsecutiveErrors-1))
+					nextPollDelay = imageTaskPollRetryDelay(consecutiveFailures, resp.Header.Get("Retry-After"))
 					continue
 				}
 			}
@@ -551,12 +558,16 @@ func pollOpenaiImageTask(c *gin.Context, info *relaycommon.RelayInfo, targets []
 				Type:    "upstream_error",
 			}, resp.StatusCode, types.ErrOptionWithSkipRetry())
 		}
-		consecutiveFailures = 0
-
 		var env imageTaskEnvelope
 		if err := common.Unmarshal(body, &env); err != nil {
-			return nil, newImageTaskError("invalid upstream image task status response")
+			if consecutiveFailures++; consecutiveFailures < maxConsecutiveErrors {
+				logger.LogWarn(c, fmt.Sprintf("image task status response was invalid, retry %d/%d", consecutiveFailures, maxConsecutiveErrors-1))
+				nextPollDelay = imageTaskPollRetryDelay(consecutiveFailures, "")
+				continue
+			}
+			return nil, newImageTaskError("invalid upstream image task status response after repeated retries")
 		}
+		consecutiveFailures = 0
 		resolved, taskErr := env.resolve(body)
 		if taskErr != nil {
 			return nil, taskErr
@@ -564,7 +575,72 @@ func pollOpenaiImageTask(c *gin.Context, info *relaycommon.RelayInfo, targets []
 		if resolved {
 			return body, nil
 		}
+		nextPollDelay = pollInterval
 	}
+}
+
+func waitForImageTaskPoll(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+			return nil
+		}
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func isRetryableImageTaskPollStatus(status int) bool {
+	switch status {
+	case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests,
+		http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func imageTaskPollRetryDelay(failures int, retryAfter string) time.Duration {
+	const (
+		minimumRetryDelay = time.Second
+		maximumRetryDelay = 10 * time.Minute
+		maximumBackoff    = 8 * time.Second
+	)
+
+	if seconds, err := strconv.Atoi(strings.TrimSpace(retryAfter)); err == nil && seconds > 0 {
+		if seconds > int(maximumRetryDelay/time.Second) {
+			return maximumRetryDelay
+		}
+		delay := time.Duration(seconds) * time.Second
+		return delay
+	}
+	if retryAt, err := http.ParseTime(retryAfter); err == nil {
+		delay := time.Until(retryAt)
+		if delay >= minimumRetryDelay {
+			if delay > maximumRetryDelay {
+				return maximumRetryDelay
+			}
+			return delay
+		}
+	}
+
+	delay := minimumRetryDelay
+	for attempt := 1; attempt < failures && delay < maximumBackoff; attempt++ {
+		delay *= 2
+	}
+	if delay > maximumBackoff {
+		return maximumBackoff
+	}
+	return delay
 }
 
 func imagePollingContextError(err error) *types.NewAPIError {
