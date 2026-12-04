@@ -136,14 +136,15 @@ jobs:
             NGINX_BACKUP_DIR=$(mktemp -d /tmp/new-api-nginx.XXXXXX)
             NGINX_DUMP=$NGINX_BACKUP_DIR/nginx-T.txt
             NGINX_CONFIG_FILES=$NGINX_BACKUP_DIR/config-files.txt
+            NGINX_SERVER_FILES=$NGINX_BACKUP_DIR/server-files.txt
             NGINX_TAR_FILES=$NGINX_BACKUP_DIR/tar-files.txt
             NGINX_BACKUP=$NGINX_BACKUP_DIR/config.tar
             NGINX_CANONICAL_FILES=$NGINX_BACKUP_DIR/canonical-files.txt
-            NGINX_HTTP_CONF_TMP=
+            NGINX_UPDATED_FILE_TMP=
             cleanup_nginx_backup() {
-              rm -f "$NGINX_BACKUP" "$NGINX_DUMP" "$NGINX_CONFIG_FILES" "$NGINX_TAR_FILES" "$NGINX_CANONICAL_FILES"
-              if [ -n "$NGINX_HTTP_CONF_TMP" ]; then
-                rm -f "$NGINX_HTTP_CONF_TMP"
+              rm -f "$NGINX_BACKUP" "$NGINX_DUMP" "$NGINX_CONFIG_FILES" "$NGINX_SERVER_FILES" "$NGINX_TAR_FILES" "$NGINX_CANONICAL_FILES"
+              if [ -n "$NGINX_UPDATED_FILE_TMP" ]; then
+                rm -f "$NGINX_UPDATED_FILE_TMP"
               fi
               rmdir "$NGINX_BACKUP_DIR"
             }
@@ -154,35 +155,12 @@ jobs:
             fi
 
             awk '/^# configuration file / { path=$0; sub(/^# configuration file /, "", path); sub(/:$/, "", path); print path }' "$NGINX_DUMP" | sort -u > "$NGINX_CONFIG_FILES"
-            NGINX_HTTP_CONF=$(awk '
-              /^# configuration file / {
-                current=$0
-                sub(/^# configuration file /, "", current)
-                sub(/:$/, "", current)
-                next
-              }
-              {
-                line=$0
-                sub(/^\357\273\277/, "", line)
-                if (line !~ /^[[:space:]]*#/ && line ~ /^[[:space:]]*http[[:space:]]*[{]/) {
-                  print current
-                  exit
-                }
-              }
-            ' "$NGINX_DUMP")
-            if [ ! -s "$NGINX_CONFIG_FILES" ] || [ -z "$NGINX_HTTP_CONF" ]; then
-              echo "Nginx active file markers and http directive lines:"
-              grep -E '^# configuration file |^[[:space:]]*http[[:space:]]*[{]' "$NGINX_DUMP" | head -n 40 || true
+            if [ ! -s "$NGINX_CONFIG_FILES" ]; then
               cleanup_nginx_backup
-              echo "Could not locate the active Nginx http block or its source files."
+              echo "Could not locate the active Nginx config files."
               exit 1
             fi
 
-            if ! NGINX_HTTP_CONF=$(realpath "$NGINX_HTTP_CONF"); then
-              cleanup_nginx_backup
-              echo "Could not resolve the active Nginx http config file."
-              exit 1
-            fi
             : > "$NGINX_CANONICAL_FILES"
             while IFS= read -r config_file; do
               if ! canonical_path=$(realpath "$config_file"); then
@@ -196,6 +174,29 @@ jobs:
             if [ ! -s "$NGINX_CANONICAL_FILES" ]; then
               cleanup_nginx_backup
               echo "No active Nginx config files were found."
+              exit 1
+            fi
+
+            : > "$NGINX_SERVER_FILES"
+            while IFS= read -r config_file; do
+              if awk '
+                /^[[:space:]]*#/ { next }
+                /^[[:space:]]*server[[:space:]]*[{]/ { has_server=1 }
+                /^[[:space:]]*proxy_pass[[:space:]]/ { has_proxy_pass=1 }
+                END { exit !(has_server && has_proxy_pass) }
+              ' "$config_file"; then
+                printf '%s\n' "$config_file" >> "$NGINX_SERVER_FILES"
+              fi
+            done < "$NGINX_CANONICAL_FILES"
+            if [ ! -s "$NGINX_SERVER_FILES" ]; then
+              echo "Active Nginx files containing server and proxy_pass directives:"
+              while IFS= read -r config_file; do
+                if grep -Eq '^[[:space:]]*server[[:space:]]*[{]|^[[:space:]]*proxy_pass[[:space:]]' "$config_file"; then
+                  printf '%s\n' "$config_file"
+                fi
+              done < "$NGINX_CANONICAL_FILES"
+              cleanup_nginx_backup
+              echo "Could not locate the active reverse-proxy server config."
               exit 1
             fi
 
@@ -217,44 +218,55 @@ jobs:
 
             update_nginx_timeouts() {
               while IFS= read -r config_file; do
+                case "$config_file" in
+                  /www/server/nginx/conf/*)
+                    sed -i -E \
+                      -e 's/^([[:space:]]*)client_max_body_size[[:space:]]+[^;]+;/\1client_max_body_size 1024m;/' "$config_file" || return 1
+                    ;;
+                esac
+              done < "$NGINX_CONFIG_FILES"
+
+              while IFS= read -r config_file; do
                 sed -i -E \
-                  -e 's/^([[:space:]]*)client_max_body_size[[:space:]]+[^;]+;/\1client_max_body_size 1024m;/' \
                   -e 's/^([[:space:]]*)proxy_read_timeout[[:space:]]+[^;]+;/\1proxy_read_timeout 660s;/' \
                   -e 's/^([[:space:]]*)proxy_send_timeout[[:space:]]+[^;]+;/\1proxy_send_timeout 660s;/' \
                   -e 's/^([[:space:]]*)send_timeout[[:space:]]+[^;]+;/\1send_timeout 660s;/' "$config_file" || return 1
-              done < "$NGINX_CANONICAL_FILES"
+              done < "$NGINX_SERVER_FILES"
+
+              while IFS= read -r config_file; do
+                NGINX_UPDATED_FILE_TMP=$config_file.new-api.$$
+                if ! cp -p "$config_file" "$NGINX_UPDATED_FILE_TMP" || ! awk '
+                  {
+                    line=$0
+                    sub(/^\357\273\277/, "", line)
+                    if (line ~ /^[[:space:]]*# Managed by new-api CI$/ ||
+                        line ~ /^[[:space:]]*proxy_read_timeout[[:space:]]+660s;$/ ||
+                        line ~ /^[[:space:]]*proxy_send_timeout[[:space:]]+660s;$/ ||
+                        line ~ /^[[:space:]]*send_timeout[[:space:]]+660s;$/) {
+                      next
+                    }
+                    if (line ~ /^[[:space:]]*server[[:space:]]*[{]/) {
+                      print
+                      print "    # Managed by new-api CI"
+                      print "    proxy_read_timeout 660s;"
+                      print "    proxy_send_timeout 660s;"
+                      print "    send_timeout 660s;"
+                      next
+                    }
+                    print
+                  }
+                ' "$config_file" > "$NGINX_UPDATED_FILE_TMP" || ! mv "$NGINX_UPDATED_FILE_TMP" "$config_file"; then
+                  rm -f "$NGINX_UPDATED_FILE_TMP"
+                  NGINX_UPDATED_FILE_TMP=
+                  return 1
+                fi
+                NGINX_UPDATED_FILE_TMP=
+              done < "$NGINX_SERVER_FILES"
             }
             if ! update_nginx_timeouts; then
               restore_nginx_config
               echo "Could not update the Nginx timeout directives. Restored the previous configuration."
               exit 1
-            fi
-
-            if ! grep -Fq '# Managed by new-api CI' "$NGINX_HTTP_CONF"; then
-              NGINX_HTTP_CONF_TMP=$NGINX_HTTP_CONF.new-api.$$
-              if ! cp -p "$NGINX_HTTP_CONF" "$NGINX_HTTP_CONF_TMP" || ! awk '
-                BEGIN { inserted=0 }
-                {
-                  line=$0
-                  sub(/^\357\273\277/, "", line)
-                  if (!inserted && line ~ /^[[:space:]]*http[[:space:]]*[{]/) {
-                    print
-                    print "    # Managed by new-api CI"
-                    print "    proxy_read_timeout 660s;"
-                    print "    proxy_send_timeout 660s;"
-                    print "    send_timeout 660s;"
-                    inserted=1
-                    next
-                  }
-                  print
-                }
-                END { if (!inserted) exit 1 }
-              ' "$NGINX_HTTP_CONF" > "$NGINX_HTTP_CONF_TMP" || ! mv "$NGINX_HTTP_CONF_TMP" "$NGINX_HTTP_CONF"; then
-                rm -f "$NGINX_HTTP_CONF_TMP"
-                restore_nginx_config
-                echo "Could not add default Nginx timeouts. Restored the previous configuration."
-                exit 1
-              fi
             fi
 
             if ! "$NGINX_BIN" -t; then
