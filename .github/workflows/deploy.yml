@@ -128,44 +128,127 @@ jobs:
             # Allow long image generations and large requests at the host reverse proxy.
             NGINX_BIN=/www/server/nginx/sbin/nginx
             [ -x "$NGINX_BIN" ] || NGINX_BIN=$(command -v nginx || true)
-            NGINX_CONF_DIR=/www/server/nginx/conf
-            NGINX_MAIN_CONF=$NGINX_CONF_DIR/nginx.conf
-            if [ -z "$NGINX_BIN" ] || [ ! -f "$NGINX_MAIN_CONF" ]; then
-              echo "Nginx binary or main config not found; cannot apply the image request timeout."
-              exit 1
-            fi
-
-            if ! grep -Eq '^[[:space:]]*http[[:space:]]*[{]' "$NGINX_MAIN_CONF"; then
-              echo "Could not find the Nginx http block in $NGINX_MAIN_CONF."
+            if [ -z "$NGINX_BIN" ]; then
+              echo "Nginx binary not found; cannot apply the image request timeout."
               exit 1
             fi
 
             NGINX_BACKUP_DIR=$(mktemp -d /tmp/new-api-nginx.XXXXXX)
-            tar -C "$NGINX_CONF_DIR" -cf "$NGINX_BACKUP_DIR/config.tar" .
-            restore_nginx_config() {
-              tar -C "$NGINX_CONF_DIR" -xf "$NGINX_BACKUP_DIR/config.tar"
-              if "$NGINX_BIN" -t; then
-                "$NGINX_BIN" -s reload
+            NGINX_DUMP=$NGINX_BACKUP_DIR/nginx-T.txt
+            NGINX_CONFIG_FILES=$NGINX_BACKUP_DIR/config-files.txt
+            NGINX_TAR_FILES=$NGINX_BACKUP_DIR/tar-files.txt
+            NGINX_BACKUP=$NGINX_BACKUP_DIR/config.tar
+            NGINX_CANONICAL_FILES=$NGINX_BACKUP_DIR/canonical-files.txt
+            NGINX_HTTP_CONF_TMP=
+            cleanup_nginx_backup() {
+              rm -f "$NGINX_BACKUP" "$NGINX_DUMP" "$NGINX_CONFIG_FILES" "$NGINX_TAR_FILES" "$NGINX_CANONICAL_FILES"
+              if [ -n "$NGINX_HTTP_CONF_TMP" ]; then
+                rm -f "$NGINX_HTTP_CONF_TMP"
               fi
+              rmdir "$NGINX_BACKUP_DIR"
+            }
+            if ! "$NGINX_BIN" -T > "$NGINX_DUMP" 2>&1; then
+              cleanup_nginx_backup
+              echo "Could not read the active Nginx configuration."
+              exit 1
+            fi
+
+            awk '/^# configuration file / { path=$0; sub(/^# configuration file /, "", path); sub(/:$/, "", path); print path }' "$NGINX_DUMP" | sort -u > "$NGINX_CONFIG_FILES"
+            NGINX_HTTP_CONF=$(awk '
+              /^# configuration file / {
+                current=$0
+                sub(/^# configuration file /, "", current)
+                sub(/:$/, "", current)
+                next
+              }
+              {
+                line=$0
+                sub(/^\357\273\277/, "", line)
+                if (line !~ /^[[:space:]]*#/ && line ~ /^[[:space:]]*http[[:space:]]*\{/) {
+                  print current
+                  exit
+                }
+              }
+            ' "$NGINX_DUMP")
+            if [ ! -s "$NGINX_CONFIG_FILES" ] || [ -z "$NGINX_HTTP_CONF" ]; then
+              cleanup_nginx_backup
+              echo "Could not locate the active Nginx http block or its source files."
+              exit 1
+            fi
+
+            if ! NGINX_HTTP_CONF=$(realpath "$NGINX_HTTP_CONF"); then
+              cleanup_nginx_backup
+              echo "Could not resolve the active Nginx http config file."
+              exit 1
+            fi
+            : > "$NGINX_CANONICAL_FILES"
+            while IFS= read -r config_file; do
+              if ! canonical_path=$(realpath "$config_file"); then
+                cleanup_nginx_backup
+                echo "Could not resolve an active Nginx config file."
+                exit 1
+              fi
+              printf '%s\n' "$canonical_path" >> "$NGINX_CANONICAL_FILES"
+            done < "$NGINX_CONFIG_FILES"
+            sort -u "$NGINX_CANONICAL_FILES" -o "$NGINX_CANONICAL_FILES"
+            if [ ! -s "$NGINX_CANONICAL_FILES" ]; then
+              cleanup_nginx_backup
+              echo "No active Nginx config files were found."
+              exit 1
+            fi
+
+            sed 's#^/##' "$NGINX_CANONICAL_FILES" > "$NGINX_TAR_FILES"
+            if ! tar -C / -cf "$NGINX_BACKUP" -T "$NGINX_TAR_FILES"; then
+              cleanup_nginx_backup
+              echo "Could not back up active Nginx config files."
+              exit 1
+            fi
+            restore_nginx_config() {
+              tar -C / -xf "$NGINX_BACKUP"
+              if "$NGINX_BIN" -t && "$NGINX_BIN" -s reload; then
+                cleanup_nginx_backup
+                return 0
+              fi
+              echo "Nginx rollback failed; the backup is retained at $NGINX_BACKUP_DIR."
+              return 1
             }
 
-            if ! find "$NGINX_CONF_DIR" -type f \( -name '*.conf' -o -name 'nginx.conf' \) -print0 |
-              xargs -0 -r sed -i -E \
-                -e 's/^([[:space:]]*)client_max_body_size[[:space:]]+[^;]+;/\1client_max_body_size 1024m;/' \
-                -e 's/^([[:space:]]*)proxy_read_timeout[[:space:]]+[^;]+;/\1proxy_read_timeout 660s;/' \
-                -e 's/^([[:space:]]*)proxy_send_timeout[[:space:]]+[^;]+;/\1proxy_send_timeout 660s;/' \
-                -e 's/^([[:space:]]*)send_timeout[[:space:]]+[^;]+;/\1send_timeout 660s;/'; then
+            update_nginx_timeouts() {
+              while IFS= read -r config_file; do
+                sed -i -E \
+                  -e 's/^([[:space:]]*)client_max_body_size[[:space:]]+[^;]+;/\1client_max_body_size 1024m;/' \
+                  -e 's/^([[:space:]]*)proxy_read_timeout[[:space:]]+[^;]+;/\1proxy_read_timeout 660s;/' \
+                  -e 's/^([[:space:]]*)proxy_send_timeout[[:space:]]+[^;]+;/\1proxy_send_timeout 660s;/' \
+                  -e 's/^([[:space:]]*)send_timeout[[:space:]]+[^;]+;/\1send_timeout 660s;/' "$config_file" || return 1
+              done < "$NGINX_CANONICAL_FILES"
+            }
+            if ! update_nginx_timeouts; then
               restore_nginx_config
               echo "Could not update the Nginx timeout directives. Restored the previous configuration."
               exit 1
             fi
 
-            if ! grep -Fq '# Managed by new-api CI' "$NGINX_MAIN_CONF"; then
-              if ! sed -i '/^[[:space:]]*http[[:space:]]*[{]/a\
-                # Managed by new-api CI\
-                proxy_read_timeout 660s;\
-                proxy_send_timeout 660s;\
-                send_timeout 660s;' "$NGINX_MAIN_CONF"; then
+            if ! grep -Fq '# Managed by new-api CI' "$NGINX_HTTP_CONF"; then
+              NGINX_HTTP_CONF_TMP=$NGINX_HTTP_CONF.new-api.$$
+              if ! cp -p "$NGINX_HTTP_CONF" "$NGINX_HTTP_CONF_TMP" || ! awk '
+                BEGIN { inserted=0 }
+                {
+                  line=$0
+                  sub(/^\357\273\277/, "", line)
+                  if (!inserted && line ~ /^[[:space:]]*http[[:space:]]*\{/) {
+                    print
+                    print "    # Managed by new-api CI"
+                    print "    proxy_read_timeout 660s;"
+                    print "    proxy_send_timeout 660s;"
+                    print "    send_timeout 660s;"
+                    inserted=1
+                    next
+                  }
+                  print
+                }
+                END { if (!inserted) exit 1 }
+              ' "$NGINX_HTTP_CONF" > "$NGINX_HTTP_CONF_TMP" || ! mv "$NGINX_HTTP_CONF_TMP" "$NGINX_HTTP_CONF"; then
+                rm -f "$NGINX_HTTP_CONF_TMP"
                 restore_nginx_config
                 echo "Could not add default Nginx timeouts. Restored the previous configuration."
                 exit 1
@@ -177,12 +260,12 @@ jobs:
               echo "Nginx config check failed. Restored the previous configuration."
               exit 1
             fi
-            if ! "$NGINX_BIN" -T 2>&1 | grep -Fq 'proxy_read_timeout 660s;'; then
+            if ! "$NGINX_BIN" -T > "$NGINX_DUMP" 2>&1 || ! grep -Fq 'proxy_read_timeout 660s;' "$NGINX_DUMP"; then
               restore_nginx_config
               echo "Nginx did not load the expected proxy_read_timeout."
               exit 1
             fi
-            if ! "$NGINX_BIN" -T 2>&1 | grep -Fq 'proxy_send_timeout 660s;'; then
+            if ! grep -Fq 'proxy_send_timeout 660s;' "$NGINX_DUMP"; then
               restore_nginx_config
               echo "Nginx did not load the expected proxy_send_timeout."
               exit 1
@@ -193,8 +276,7 @@ jobs:
               exit 1
             fi
 
-            rm -f "$NGINX_BACKUP_DIR/config.tar"
-            rmdir "$NGINX_BACKUP_DIR"
+            cleanup_nginx_backup
 
             docker compose "$@" pull new-api
             docker compose "$@" up -d new-api
