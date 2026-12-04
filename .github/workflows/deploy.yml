@@ -171,6 +171,8 @@ jobs:
               }
             ' "$NGINX_DUMP")
             if [ ! -s "$NGINX_CONFIG_FILES" ] || [ -z "$NGINX_HTTP_CONF" ]; then
+              echo "Nginx active file markers and http directive lines:"
+              grep -E '^# configuration file |^[[:space:]]*http[[:space:]]*[{]' "$NGINX_DUMP" | head -n 40 || true
               cleanup_nginx_backup
               echo "Could not locate the active Nginx http block or its source files."
               exit 1
