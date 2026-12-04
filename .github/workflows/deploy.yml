@@ -164,7 +164,7 @@ jobs:
               {
                 line=$0
                 sub(/^\357\273\277/, "", line)
-                if (line !~ /^[[:space:]]*#/ && line ~ /^[[:space:]]*http[[:space:]]*\{/) {
+                if (line !~ /^[[:space:]]*#/ && line ~ /^[[:space:]]*http[[:space:]]*[{]/) {
                   print current
                   exit
                 }
@@ -235,7 +235,7 @@ jobs:
                 {
                   line=$0
                   sub(/^\357\273\277/, "", line)
-                  if (!inserted && line ~ /^[[:space:]]*http[[:space:]]*\{/) {
+                  if (!inserted && line ~ /^[[:space:]]*http[[:space:]]*[{]/) {
                     print
                     print "    # Managed by new-api CI"
                     print "    proxy_read_timeout 660s;"
