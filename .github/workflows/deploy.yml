@@ -7,6 +7,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      diagnose_only:
+        description: Run read-only production diagnostics without building or deploying
+        type: boolean
+        default: false
 
 env:
   # ghcr 仓库名必须全小写
@@ -15,6 +20,7 @@ env:
 jobs:
   build-and-push:
     name: Build & push image
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.diagnose_only }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -71,6 +77,7 @@ jobs:
 
   deploy:
     name: Deploy over SSH
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.diagnose_only }}
     needs: build-and-push
     runs-on: ubuntu-latest
     steps:
@@ -300,3 +307,186 @@ jobs:
               exit 1
             fi
             docker image prune -f
+
+  diagnose-production:
+    name: Read production image timeout diagnostics
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.diagnose_only }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read server logs and proxy status
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          port: ${{ secrets.SSH_PORT }}
+          envs: DEPLOY_PATH
+          script: |
+            set -eu
+            cd "$DEPLOY_PATH"
+            BASE_COMPOSE_FILE=
+            for candidate in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
+              if [ -f "$candidate" ]; then
+                BASE_COMPOSE_FILE=$candidate
+                break
+              fi
+            done
+            if [ -z "$BASE_COMPOSE_FILE" ]; then
+              echo "No Compose file found in the deployment directory."
+              exit 1
+            fi
+            set -- -f "$BASE_COMPOSE_FILE"
+            case "$BASE_COMPOSE_FILE" in
+              compose.yaml) DEFAULT_COMPOSE_OVERRIDE=compose.override.yaml ;;
+              compose.yml) DEFAULT_COMPOSE_OVERRIDE=compose.override.yml ;;
+              docker-compose.yaml) DEFAULT_COMPOSE_OVERRIDE=docker-compose.override.yaml ;;
+              docker-compose.yml) DEFAULT_COMPOSE_OVERRIDE=docker-compose.override.yml ;;
+            esac
+            if [ -f "$DEFAULT_COMPOSE_OVERRIDE" ]; then
+              set -- "$@" -f "$DEFAULT_COMPOSE_OVERRIDE"
+            fi
+            if [ -f image-timeout.override.yml ]; then
+              set -- "$@" -f image-timeout.override.yml
+            fi
+
+            echo "--- Production containers ---"
+            docker compose "$@" ps
+            APP_CONTAINER=$(docker compose "$@" ps -q new-api)
+            DB_CONTAINER=$(docker compose "$@" ps -q mysql || true)
+            if [ -z "$APP_CONTAINER" ]; then
+              echo "The new-api service is not running."
+              exit 1
+            fi
+            echo "--- Runtime timeout settings ---"
+            docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$APP_CONTAINER" | grep -E '^(RELAY_TIMEOUT|ERROR_LOG_ENABLED|LOG_SQL_DSN)=' | sed -E 's/^(LOG_SQL_DSN)=.*/\1=[configured]/' || true
+
+            if [ -n "$DB_CONTAINER" ]; then
+              echo "--- Recent image and 110-180 second error logs ---"
+              if ! docker exec -i "$DB_CONTAINER" sh -lc 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot --batch --raw new-api' <<'SQL'
+            SELECT FROM_UNIXTIME(l.created_at) AS created_at,
+                   l.model_name,
+                   l.channel_id,
+                   c.name AS channel_name,
+                   c.type AS channel_type,
+                   l.use_time AS elapsed_seconds,
+                   l.is_stream,
+                   IF(JSON_VALID(l.other), COALESCE(JSON_UNQUOTE(JSON_EXTRACT(l.other, '$.status_code')), ''), '') AS upstream_status,
+                   l.request_id,
+                   l.upstream_request_id,
+                   LEFT(l.content, 500) AS error_message
+            FROM logs AS l
+            LEFT JOIN channels AS c ON c.id = l.channel_id
+            WHERE l.type = 5
+              AND l.created_at >= UNIX_TIMESTAMP() - 259200
+              AND (l.model_name LIKE '%image%'
+                   OR l.content LIKE '%image%'
+                   OR l.content LIKE '%origin web server%'
+                   OR l.use_time BETWEEN 110 AND 180)
+            ORDER BY l.created_at DESC, l.id DESC
+            LIMIT 80;
+            SQL
+              then
+                echo "Could not query error logs from the MySQL service."
+              fi
+            else
+              echo "MySQL service not found in this Compose project."
+            fi
+
+            echo "--- Recent upstream channel errors (sensitive error details omitted) ---"
+            docker logs --since 72h --timestamps "$APP_CONTAINER" 2>&1 | awk '
+              index($0, "channel error (channel #") == 0 { next }
+              {
+                field_count = split($0, fields, /\|/)
+                if (field_count < 3) next
+                detail = fields[3]
+                channel = detail
+                sub(/^.*channel #/, "", channel)
+                sub(/,.*/, "", channel)
+                status = detail
+                sub(/^.*status code: /, "", status)
+                sub(/\).*/, "", status)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", fields[2])
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", fields[1])
+                printf "%s request_id=%s channel_id=%s status=%s\n", fields[1], fields[2], channel, status
+              }
+            ' | tail -n 80 || true
+
+            echo "--- Loaded Nginx timeout directives for the deployment host ---"
+            NGINX_BIN=/www/server/nginx/sbin/nginx
+            [ -x "$NGINX_BIN" ] || NGINX_BIN=$(command -v nginx || true)
+            NGINX_DUMP=$(mktemp)
+            if [ -n "$NGINX_BIN" ] && "$NGINX_BIN" -T > "$NGINX_DUMP" 2>&1; then
+              awk '
+                /^# configuration file / { source = $0 }
+                /^[[:space:]]*(proxy_read_timeout|proxy_send_timeout|send_timeout)[[:space:]]/ {
+                  printf "%s line %d: %s\n", source, FNR, $0
+                }
+              ' "$NGINX_DUMP"
+              echo "--- Matching Nginx server and location timeout scopes ---"
+              awk '
+                function brace_delta(text, copy, opens, closes) {
+                  copy = text
+                  opens = gsub(/\{/, "", copy)
+                  closes = gsub(/\}/, "", copy)
+                  return opens - closes
+                }
+                /^# configuration file / { source = $0 }
+                !in_server && /^[[:space:]]*server[[:space:]]*\{/ {
+                  in_server = 1
+                  depth = 0
+                  line_count = 0
+                  relevant = 0
+                  server_source = source
+                }
+                in_server {
+                  lines[++line_count] = $0
+                  if ($0 ~ /^[[:space:]]*server_name[[:space:]]/ && $0 ~ /blitz[.]mom/) relevant = 1
+                  depth += brace_delta($0)
+                  if (depth == 0) {
+                    if (relevant) {
+                      print server_source
+                      for (i = 1; i <= line_count; i++) {
+                        if (lines[i] ~ /^[[:space:]]*(server_name|location|include|proxy_read_timeout|proxy_send_timeout|send_timeout)[[:space:]]/) print "  " lines[i]
+                      }
+                    }
+                    delete lines
+                    in_server = 0
+                  }
+                }
+              ' "$NGINX_DUMP"
+            else
+              echo "Nginx configuration dump is unavailable."
+            fi
+            rm -f "$NGINX_DUMP"
+
+            echo "--- Nginx upstream timeout errors for image generation ---"
+            found_error_log=0
+            for error_log in /www/wwwlogs/*error*.log /www/server/nginx/logs/error.log; do
+              if [ -f "$error_log" ] && [ -r "$error_log" ]; then
+                matches=$(grep -E 'upstream timed out|client timed out' "$error_log" | grep -F '/v1/images/generations' | tail -n 40 | sed -E 's/client: [^,]+, /client: [REDACTED], /' || true)
+                if [ -n "$matches" ]; then
+                  printf '%s\n' "$matches"
+                  found_error_log=1
+                fi
+              fi
+            done
+            if [ "$found_error_log" -eq 0 ]; then
+              echo "No matching Nginx timeout errors found."
+            fi
+
+            echo "--- Recent image generation HTTP status from Nginx access logs ---"
+            found_access_log=0
+            for access_log in /www/wwwlogs/*blitz*.log /www/server/nginx/logs/access.log; do
+              if [ -f "$access_log" ] && [ -r "$access_log" ]; then
+                matches=$(tail -n 200000 "$access_log" | awk '$7 ~ /^\/v1\/images\/generations([? ]|$)/ { path=$7; sub(/\?.*/, "", path); print $4, $6, path, $9 }' | tail -n 40)
+                if [ -n "$matches" ]; then
+                  printf '%s\n' "$matches"
+                  found_access_log=1
+                fi
+              fi
+            done
+            if [ "$found_access_log" -eq 0 ]; then
+              echo "No matching recent access-log entries found."
+            fi
